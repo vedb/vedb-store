@@ -48,7 +48,7 @@ import functools
 from .utils import get_frame_indices, get_time_split, onoff_from_binary
 # Gaze-pipeline file names and default processing tags come from vedb_gaze,
 # so loading here always matches what vedb_gaze.pipelines.pipeline_vedb writes
-from vedb_gaze.utils import make_file_strings, defaults as gaze_defaults
+from vedb_gaze.utils import make_file_strings, load_pipeline_elements, defaults as gaze_defaults
 from vedb_gaze.options import config as gaze_config
 from vedb_gaze.odometry import load_odometry
 
@@ -254,6 +254,48 @@ def _get_pipeline(pipeline=None):
     return out
 
 
+# Lazily loaded gaze-pipeline data, cleared when a new pipeline is set
+_PIPELINE_ATTRS = ('_pupil', '_eyelid', '_gaze', '_error')
+# Pipeline elements that can be stored as properties by `load_gaze_pipeline`
+_PROPERTY_ELEMENTS = ('pupil', 'eyelid', 'gaze', 'error')
+
+
+def _set_pipeline_state(obj, pipeline=None, clock=None, validation_epoch=None):
+    """Set pipeline tags / clock / validation epoch on `obj` and clear its
+    lazily loaded pipeline data (shared by Session and SessionClip)"""
+    obj.pipeline = _get_pipeline(pipeline)
+    if clock is not None:
+        obj.clock = clock
+    if validation_epoch is not None:
+        obj.validation_epoch = int(validation_epoch)
+    for attr in _PIPELINE_ATTRS:
+        setattr(obj, attr, None)
+    obj.gaze_paths = None
+
+
+def _build_gaze_paths(obj, session):
+    """File name templates ('%s' for the eye) for `obj.pipeline`"""
+    if obj.pipeline is None:
+        obj.pipeline = _get_pipeline(None)
+    obj.gaze_paths = make_file_strings(**obj.pipeline, **_session_file_kwargs(session), eye=None,
+                                       validation_epoch=obj.validation_epoch)
+    return obj.gaze_paths
+
+
+def _store_pipeline_properties(obj, elements):
+    """Fill lazily loaded properties from `load_pipeline_elements` output"""
+    for k in _PROPERTY_ELEMENTS:
+        value = elements.get(k)
+        if value is None:
+            continue
+        if k == 'error':
+            # one entry per eye, a list over the (single) set validation epoch
+            value = dict((e, v[0]) for e, v in value.items())
+            if any(v is None for v in value.values()):
+                continue
+        setattr(obj, '_' + k, value)
+
+
 class Session(object):
     """Representation of a VEDB recording session.
     
@@ -282,15 +324,14 @@ class Session(object):
         
         self.folder = folder.name
         self.clock = clock
-        self.gaze_paths = None
         self._base_path = folder.parent
         self._path = None
         self._paths = None
-        self._gaze = None
-        self._pupil = None
-        self._eyelids = None
-        self._error = None
         self._features = None
+        # Gaze pipeline: default tags until `set_gaze_pipeline` is called;
+        # file names (`gaze_paths`) are built when first needed
+        self.validation_epoch = 0
+        _set_pipeline_state(self)
         self._world_time = None
         self._recording_duration = self.world_time[-1] - self.world_time[0]
         if clip_labels is not None:
@@ -331,51 +372,101 @@ class Session(object):
             self.clips[j].tag = f'{location}:{task}'
         
 
-    def load_gaze_pipeline(self, pipeline=None, clock='native', validation_epoch=0, eye=None):
-        """Set file names (`self.gaze_paths`) for a gaze pipeline
+    def set_gaze_pipeline(self, pipeline=None, clock=None, validation_epoch=None):
+        """Set which gaze pipeline's outputs this session loads
 
-        File names are built by `vedb_gaze.utils.make_file_strings`, so they
-        match the outputs of `vedb_gaze.pipelines.pipeline_vedb`.
+        Stores the full set of processing tags in `self.pipeline`, builds
+        the file name templates (`self.gaze_paths`, with '%s' for the eye;
+        built by `vedb_gaze.utils.make_file_strings`, so they match the
+        outputs of `vedb_gaze.pipelines.pipeline_vedb`), and clears any
+        already loaded pipeline data (`pupil`, `eyelid`, `gaze`, `error`), so
+        that these properties load from the new pipeline. Nothing is loaded
+        here; see `load_gaze_pipeline` to load all pipeline elements.
 
         Parameters
         ----------
-        pipeline : dict, optional
-            dict of preprocessing step tags (strings), each of which identifies
-            how a step of preprocessing was handled, keyed as in
+        pipeline : dict or None, optional
+            dict of preprocessing step tags (strings), each of which
+            identifies how a step of preprocessing was handled, keyed as in
             `vedb_gaze.utils.make_file_strings` (e.g. 'pupil', 'calibration',
             'error'). Tags not given are taken from `pipeline_default` (the
-            vedb_gaze config defaults).
-        clock : str, optional
-            clock for loaded data; 'native' by default
-        validation_epoch : int, optional
-            validation epoch for the error file, by default 0
-        eye : str or None, optional
-            'left' or 'right' to fill in file names; None (default) leaves a
-            '%s' placeholder for the eye
+            vedb_gaze config defaults); None (default) sets all defaults.
+        clock : str or None, optional
+            clock for loaded data; None (default) keeps the current clock
+            ('native' unless set otherwise)
+        validation_epoch : int or None, optional
+            validation epoch for the error file (`error` property); None
+            (default) keeps the current epoch (0 unless set otherwise)
         """
-        self.clock = clock
-        self.gaze_paths = make_file_strings(**_get_pipeline(pipeline), **_session_file_kwargs(self.folder),
-                                            eye=eye, validation_epoch=validation_epoch)
+        _set_pipeline_state(self, pipeline, clock=clock, validation_epoch=validation_epoch)
+        _build_gaze_paths(self, self.folder)
 
+    def load_gaze_pipeline(self, pipeline=None, load_as_properties=False, eye=('left', 'right'), **kwargs):
+        """Load all elements of the gaze pipeline for this session
+
+        Loads with `vedb_gaze.utils.load_pipeline_elements` from this
+        session's folder in PROC_PATH, for the pipeline set by
+        `set_gaze_pipeline` (the vedb_gaze defaults if it has not been
+        called) and the set validation epoch.
+
+        Parameters
+        ----------
+        pipeline : dict or None, optional
+            if given, first call `set_gaze_pipeline(pipeline=pipeline)` to set
+            (and clear previously loaded data for) a new pipeline. If None
+            (default), use the currently set pipeline.
+        load_as_properties : bool, optional
+            if True, also store the loaded 'pupil', 'eyelid', 'gaze', and
+            'error' (for the set validation epoch) as this session's
+            `pupil`, `eyelid`, `gaze`, and `error` properties, so they are
+            not loaded again. By default False.
+        eye : str or tuple, optional
+            eye(s) to load, by default ('left', 'right'); see
+            `load_pipeline_elements`
+        **kwargs
+            passed to `load_pipeline_elements` (e.g. `fov_str`)
+
+        Returns
+        -------
+        dict
+            pipeline elements, as returned by `load_pipeline_elements`:
+            'folder', plus e.g. 'pupil', 'eyelid', 'gaze' (dicts keyed by eye),
+            'calibration' (eye -> Calibration), marker / cluster files, and
+            'error' (per eye, a list with one entry for the set validation
+            epoch). Steps whose tag is None are omitted.
+        """
+        if pipeline is not None:
+            self.set_gaze_pipeline(pipeline=pipeline)
+        elif self.gaze_paths is None:
+            _build_gaze_paths(self, self.folder)
+        kwargs = dict(_session_file_kwargs(self.folder), **kwargs)
+        elements = load_pipeline_elements(PROC_PATH / self.folder, **self.pipeline, eye=eye,
+                                          validation_epoch=self.validation_epoch, **kwargs)
+        if load_as_properties:
+            _store_pipeline_properties(self, elements)
+        return elements
 
     def load_gaze(self, pipeline=None, eye='both', clock='native'):
         """Load estimate of gaze based on particular pipeline tag
 
-        See also Session.gaze and Session.load_gaze_pipeline()
+        See also Session.gaze and Session.set_gaze_pipeline()
 
         Parameters
         ----------
         pipeline : dict, optional
             dict of preprocessing step tags (strings), keyed as in
-            `vedb_gaze.utils.make_file_strings`; tags not given are taken
-            from `pipeline_default` (see `Session.load_gaze_pipeline`)
+            `vedb_gaze.utils.make_file_strings`. None (default) uses the
+            pipeline set by `set_gaze_pipeline` (`self.pipeline`). A given
+            `pipeline` is used for this call only (tags not given are taken
+            from `pipeline_default`) and does not change the set pipeline.
         clock : str, optional
             which timestamps gaze should have. Default is 'native', which means at ~120 hz
             (native eye camera temporal resolution). 'world_time' specifies that gaze should be
             matched to nearest world timestamp (or averaged over a window according to
             `kwargs` that are passed on to `match_timepoints()`)
         """
-        gaze_paths = make_file_strings(**_get_pipeline(pipeline), **_session_file_kwargs(self.folder), eye=None)
+        tags = self.pipeline if pipeline is None else _get_pipeline(pipeline)
+        gaze_paths = make_file_strings(**tags, **_session_file_kwargs(self.folder), eye=None)
 
         gaze = dict(left=dict(np.load(PROC_PATH / self.folder / (gaze_paths['gaze']%'left'))),
                     right=dict(np.load(PROC_PATH / self.folder / (gaze_paths['gaze']%'right'))))
@@ -402,10 +493,35 @@ class Session(object):
         return
     
     @property
+    def pupil(self):
+        """Pupil detection for both eyes (native eye video time), for the
+        pipeline set by `set_gaze_pipeline()`"""
+        if self.gaze_paths is None:
+            _build_gaze_paths(self, self.folder)
+        if self._pupil is None:
+            self._pupil = dict((lr, dict(np.load(PROC_PATH / self.folder / (self.gaze_paths['pupil']%lr),
+                                                 allow_pickle=True))) \
+                               for lr in ['left','right'])
+        return self._pupil
+
+    @property
+    def eyelid(self):
+        """Eyelid detection for both eyes (native eye video time), for the
+        pipeline set by `set_gaze_pipeline()`; None if the pipeline's
+        'eyelid' tag is None"""
+        if self.gaze_paths is None:
+            _build_gaze_paths(self, self.folder)
+        if (self._eyelid is None) and (self.gaze_paths['eyelid'] is not None):
+            self._eyelid = dict((lr, dict(np.load(PROC_PATH / self.folder / (self.gaze_paths['eyelid']%lr),
+                                                  allow_pickle=True))) \
+                                for lr in ['left','right'])
+        return self._eyelid
+
+    @property
     def gaze(self):
         """Always native eye video time for both eyes, if you want other clocks use Session.load_gaze()"""
         if self.gaze_paths is None:
-            self.load_gaze_pipeline()
+            _build_gaze_paths(self, self.folder)
         if self._gaze is None:
             self._gaze = dict((lr, dict(np.load(PROC_PATH / self.folder / (self.gaze_paths['gaze']%lr)))) \
                                for lr in ['left','right'])
@@ -414,12 +530,12 @@ class Session(object):
     @property
     def error(self):
         """Gaze error for both eyes, for the validation epoch set in
-        `load_gaze_pipeline()` (epoch 0 by default)"""
+        `set_gaze_pipeline()` (epoch 0 by default)"""
         if self.gaze_paths is None:
-            self.load_gaze_pipeline()
+            _build_gaze_paths(self, self.folder)
         if self._error is None:
-            # make_file_strings returns a list of error files, one per
-            # validation epoch; load_gaze_pipeline asks for a single epoch
+            # gaze_paths['error'] is a list with one file, for the set
+            # validation epoch
             self._error = dict((lr, dict(np.load(PROC_PATH / self.folder / (self.gaze_paths['error'][0]%lr)))) \
                                for lr in ['left','right'])
         return self._error
@@ -674,12 +790,13 @@ class SessionClip(object):
         self.session = session
         self.tag = tag
         # lazy loading
-        self.gaze_paths = None
         self._session_obj = None
-        self._pupil = None
-        self._gaze = None
-        self._error = None
         self._odometry = None
+        # Gaze pipeline: default tags until `set_gaze_pipeline` is called;
+        # file names (`gaze_paths`) are built when first needed
+        self.clock = 'native'
+        self.validation_epoch = 0
+        _set_pipeline_state(self)
     
     @classmethod
     def from_indices(cls, onset_i, offset_i, timestamps, session=None, tag=None):
@@ -766,20 +883,84 @@ class SessionClip(object):
     def __rsub__(self, other):
         return ClipList(_as_clips(other)) - self
     
-    def load_gaze_pipeline(self, pipeline=None, clock='native', eye=None, validation_epoch=0):
-        """Load specific gaze pipeline. Allows for non-default gaze to be loaded.
+    def set_gaze_pipeline(self, pipeline=None, clock=None, validation_epoch=None):
+        """Set which gaze pipeline's outputs this clip loads
 
-        Sets `self.gaze_paths`; see `Session.load_gaze_pipeline` for arguments.
-        `pipeline` keys follow `vedb_gaze.utils.make_file_strings`, and tags
-        not given are taken from `pipeline_default`.
+        Stores the full set of processing tags in `self.pipeline`, builds
+        the file name templates (`self.gaze_paths`, with '%s' for the eye),
+        and clears any already loaded pipeline data (`pupil`, `eyelid`,
+        `gaze`, `error`), so that these properties load from the new
+        pipeline. Nothing is loaded here; see `load_gaze_pipeline`. See
+        `Session.set_gaze_pipeline` for the arguments; `clock` ('native' or
+        'world_time') also sets the clock that `pupil`, `eyelid` and `gaze`
+        are matched to. If the clip has no session, only the tags, clock and
+        validation epoch are set (`gaze_paths` stays None).
         """
-        self.clock = clock
-        if self.session is None:
-            return None
-        self.gaze_paths = make_file_strings(**_get_pipeline(pipeline), **_session_file_kwargs(self.session),
-                                            eye=eye, validation_epoch=validation_epoch)
+        _set_pipeline_state(self, pipeline, clock=clock, validation_epoch=validation_epoch)
+        if self.session is not None:
+            _build_gaze_paths(self, self.session)
 
-        #self._error = dict((lr, np.load(self.gaze_paths['gaze']%lr)) for lr in eye)
+    def _ensure_gaze_paths(self):
+        """Build `gaze_paths` for the set pipeline if needed"""
+        if self.session is None:
+            raise ValueError('Cannot load gaze pipeline data for a clip with no `session`')
+        if self.gaze_paths is None:
+            _build_gaze_paths(self, self.session)
+        return self.gaze_paths
+
+    def _clip_eye_data(self, per_eye):
+        """Clip each eye's arraydict to this clip and match it to `self.clock`"""
+        out = dict((e, self(d)) for e, d in per_eye.items())
+        if self.clock != 'native':
+            if self.clock == 'world_time':
+                this_time = self.load('world_time')
+            else:
+                raise NotImplementedError("can only handle 'native' and 'world_time' for clocks so far")
+            for e in out.keys():
+                out[e] = utils.match_time_points(dict(timestamp=this_time), out[e])
+        return out
+
+    def load_gaze_pipeline(self, pipeline=None, load_as_properties=False, eye=('left', 'right'), **kwargs):
+        """Load all elements of the gaze pipeline for this clip
+
+        As `Session.load_gaze_pipeline`, but the per-eye time series
+        ('pupil', 'eyelid', 'gaze') are clipped to this clip and matched to
+        the set clock (as the `pupil`, `eyelid` and `gaze` properties are).
+        Calibration, marker / cluster files and 'error' are for the whole
+        session.
+
+        Parameters
+        ----------
+        pipeline : dict or None, optional
+            if given, first call `set_gaze_pipeline(pipeline=pipeline)`; if
+            None (default), use the currently set pipeline
+        load_as_properties : bool, optional
+            if True, also store the loaded 'pupil', 'eyelid', 'gaze', and
+            'error' as this clip's `pupil`, `eyelid`, `gaze`, and `error`
+            properties. By default False.
+        eye : str or tuple, optional
+            eye(s) to load, by default ('left', 'right')
+        **kwargs
+            passed to `vedb_gaze.utils.load_pipeline_elements`
+
+        Returns
+        -------
+        dict
+            pipeline elements (see `Session.load_gaze_pipeline`), with
+            'pupil', 'eyelid' and 'gaze' clipped
+        """
+        if pipeline is not None:
+            self.set_gaze_pipeline(pipeline=pipeline)
+        self._ensure_gaze_paths()
+        kwargs = dict(_session_file_kwargs(self.session), **kwargs)
+        elements = load_pipeline_elements(PROC_PATH / self.session, **self.pipeline, eye=eye,
+                                          validation_epoch=self.validation_epoch, **kwargs)
+        for k in ('pupil', 'eyelid', 'gaze'):
+            if elements.get(k) is not None:
+                elements[k] = self._clip_eye_data(elements[k])
+        if load_as_properties:
+            _store_pipeline_properties(self, elements)
+        return elements
 
     def quickshow(self, n=5, buffer=0.05, with_gaze_box=True, axs=None):
         if self.session is None:
@@ -820,50 +1001,46 @@ class SessionClip(object):
 
     @property
     def pupil(self):
-        if self.gaze_paths is None:
-            self.load_gaze_pipeline()
+        """Pupil detection for both eyes, clipped to this clip and matched
+        to the set clock, for the pipeline set by `set_gaze_pipeline()`"""
+        paths = self._ensure_gaze_paths()
         if self._pupil is None:
-            self._pupil = dict((lr, self(dict(np.load(PROC_PATH / self.session / (self.gaze_paths['pupil']%lr),
-                                                      allow_pickle=True)))) \
-                               for lr in ['left','right'])
-            # Enumerate options here for clock
-            if self.clock != 'native':
-                if self.clock == 'world_time':
-                    this_time = self.load('world_time')
-                else:
-                    raise NotImplementedError("can only handle 'native' and 'world_time' for clocks so far")
-                for e in self._pupil.keys():
-                    self._pupil[e] = utils.match_time_points(dict(timestamp=this_time), self._pupil[e])
+            self._pupil = self._clip_eye_data(dict(
+                (lr, dict(np.load(PROC_PATH / self.session / (paths['pupil']%lr), allow_pickle=True)))
+                for lr in ['left','right']))
         return self._pupil
-    
+
+    @property
+    def eyelid(self):
+        """Eyelid detection for both eyes, clipped to this clip and matched
+        to the set clock; None if the pipeline's 'eyelid' tag is None"""
+        paths = self._ensure_gaze_paths()
+        if (self._eyelid is None) and (paths['eyelid'] is not None):
+            self._eyelid = self._clip_eye_data(dict(
+                (lr, dict(np.load(PROC_PATH / self.session / (paths['eyelid']%lr), allow_pickle=True)))
+                for lr in ['left','right']))
+        return self._eyelid
+
     @property
     def gaze(self):
-        if self.gaze_paths is None:
-            self.load_gaze_pipeline()
+        """Gaze for both eyes, clipped to this clip and matched to the set
+        clock, for the pipeline set by `set_gaze_pipeline()`"""
+        paths = self._ensure_gaze_paths()
         if self._gaze is None:
-            self._gaze = dict((lr, self(dict(np.load(PROC_PATH / self.session / (self.gaze_paths['gaze']%lr))))) \
-                               for lr in ['left','right'])
-            # Enumerate options here for clock
-            if self.clock != 'native':
-                if self.clock == 'world_time':
-                    this_time = self.load('world_time')
-                else:
-                    raise NotImplementedError("can only handle 'native' and 'world_time' for clocks so far")
-                #this_time = getattr(self, this_time)
-                for e in self._gaze.keys():
-                    self._gaze[e] = utils.match_time_points(dict(timestamp=this_time), self._gaze[e])
+            self._gaze = self._clip_eye_data(dict(
+                (lr, dict(np.load(PROC_PATH / self.session / (paths['gaze']%lr))))
+                for lr in ['left','right']))
         return self._gaze
 
     @property
     def error(self):
         """Gaze error for both eyes (whole session, not clipped), for the
-        validation epoch set in `load_gaze_pipeline()` (epoch 0 by default)"""
-        if self.gaze_paths is None:
-            self.load_gaze_pipeline()
+        validation epoch set in `set_gaze_pipeline()` (epoch 0 by default)"""
+        paths = self._ensure_gaze_paths()
         if self._error is None:
-            # make_file_strings returns a list of error files, one per
-            # validation epoch; load_gaze_pipeline asks for a single epoch
-            self._error = dict((lr, dict(np.load(PROC_PATH / self.session / (self.gaze_paths['error'][0]%lr)))) \
+            # gaze_paths['error'] is a list with one file, for the set
+            # validation epoch
+            self._error = dict((lr, dict(np.load(PROC_PATH / self.session / (paths['error'][0]%lr)))) \
                                for lr in ['left','right'])
         return self._error
 
@@ -995,6 +1172,8 @@ class SessionClip(object):
             return time
         elif data_type == 'gaze':
             ses = Session(self.session)
+            # use this clip's pipeline unless one is given
+            kwargs.setdefault('pipeline', self.pipeline)
             gaze = ses.load_gaze(**kwargs)
             return self(gaze)
         elif (data_type == 'odometry') and processed:
@@ -1086,19 +1265,17 @@ class SessionClip(object):
         pupil_str, gaze_str : str or None, optional
             pupil / gaze file name templates (with '%s' for the eye) in
             PROC_PATH / <session>. By default None, which uses this clip's
-            pipeline (`self.gaze_paths`, set by `load_gaze_pipeline()`; the
+            pipeline (`self.gaze_paths`, set by `set_gaze_pipeline()`; the
             vedb_gaze default tags if it has not been called).
         """
         if (pupil_str is None) or (gaze_str is None):
-            if self.gaze_paths is None:
-                self.load_gaze_pipeline()
+            paths = self._ensure_gaze_paths()
             if pupil_str is None:
-                pupil_str = self.gaze_paths['pupil']
+                pupil_str = paths['pupil']
             if gaze_str is None:
-                gaze_str = self.gaze_paths['gaze']
+                gaze_str = paths['gaze']
         if ('%s' not in pupil_str) or ('%s' not in gaze_str):
-            raise ValueError("pupil / gaze file names need a '%s' placeholder for the eye; "
-                             "call load_gaze_pipeline() with eye=None")
+            raise ValueError("pupil / gaze file names need a '%s' placeholder for the eye")
         global eye_left_frame
         global eye_left_image
         global eye_right_frame    
