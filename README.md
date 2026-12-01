@@ -79,7 +79,8 @@ gaze = ses.gaze                                # now from that pipeline
 # gaze / error as the session's properties. Passing pipeline= sets it first.
 elements = ses.load_gaze_pipeline(load_as_properties=True)
 
-# Clips (from <session>/<session>.csv, if present)
+# Clips (from <session>/<session>.csv, if present), as a SessionClipList
+# (summaries, filters and time operators below work on it directly)
 for clip in ses.clips:
     print(clip.tag, clip.duration)
 clip = ses.clips[0]

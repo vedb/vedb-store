@@ -338,6 +338,17 @@ class Session(object):
             self.load_clips(clip_labels)
 
     def load_clips(self, clip_labels='native'):
+        """Set `self.clips`: a SessionClipList of the labelled clips in
+        <session>/<session>.csv (empty if there is no csv or it can't be
+        parsed), on this session's world-video timeline
+
+        Parameters
+        ----------
+        clip_labels : str or tuple, optional
+            'native' (default) to keep the csv's location / task labels, or
+            (location_mapping, task_mapping), each 'native' or the name of a
+            yaml file in BASE_PATH mapping csv labels to new labels
+        """
         clip_file = pathlib.Path(self.path) / f'{self.folder}.csv'
         self.clips = []
         if clip_file.exists():
@@ -370,6 +381,9 @@ class Session(object):
             else:
                 task = task_mapping[self.clips[j].task]
             self.clips[j].tag = f'{location}:{task}'
+        # Clips of this session, on its world-video timeline
+        self.clips = SessionClipList([(c.onset, c.offset) for c in self.clips], self.world_time,
+                                     session=self.folder, tags=[c.tag for c in self.clips])
         
 
     def set_gaze_pipeline(self, pipeline=None, clock=None, validation_epoch=None):
