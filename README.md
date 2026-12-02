@@ -183,6 +183,17 @@ vedb-store does not keep its own copy of anything vedb-gaze defines:
   `vedb_gaze.utils.load_pipeline_elements` (for a clip, pupil / eyelid /
   gaze are clipped; calibration, markers and error are whole-session).
 - **Data folders** default to vedb-gaze's `base_dir` / `proc_dir` (above).
+  A session stored elsewhere can be opened with its full path,
+  `Session('/elsewhere/2021_02_27_10_12_44', proc_path='/elsewhere/proc/2021_02_27_10_12_44')`
+  (`proc_path` defaults to `proc_directory / <session>`). Its clips, and
+  clips derived from them by `+ & -`, `dilate`, etc., keep these folders
+  (`clip.path`, `clip.proc_path`), so `clip.load(...)` and the gaze
+  properties read from them; a clip can also be made directly with
+  `SessionClip(onset, offset, path=..., proc_path=...)` (its session name
+  is then the folder name). `ClipList.save` / `load` keep the folders.
+  Session metadata (field of view, checkerboard size, used to build gaze
+  file names) still comes from `session_info.npz` in `vedb_directory`,
+  by session name.
 - **Utilities** in `vedb_store.utils` such as `onoff_from_binary`,
   `match_time_points` and `get_frame_indices` are vedb-gaze's functions.
 - **Odometry** is loaded with `vedb_gaze.odometry.load_odometry`
