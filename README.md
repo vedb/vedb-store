@@ -61,16 +61,26 @@ tt, frames = ses.load('world_camera', time_idx=(60, 65), size=0.25)
 tt, odo = ses.load('odometry', time_idx=(60, 65))        # processed (see below)
 tt, pitch = ses.load('odometry:pitch', time_idx=(60, 65))
 
-# Gaze-pipeline outputs, for the default vedb-gaze tags
+# Gaze-pipeline outputs, for the default vedb-gaze tags (loaded on first use)
 gaze = ses.gaze                                # {'left': ..., 'right': ...}
+pupil = ses.pupil                              # also ses.eyelid
 err = ses.error                                # validation epoch 0
 best = ses.load_gaze(eye='best', clock='world_time')
 
 # Another pipeline: give only the tags that differ from the defaults,
-# with vedb-gaze's names ('pupil', 'calibration', 'error', ...)
-ses.load_gaze_pipeline(pipeline=dict(calibration='monocular_tps_default'))
+# with vedb-gaze's names ('pupil', 'calibration', 'error', ...).
+# set_gaze_pipeline only sets which files are used (ses.pipeline,
+# ses.gaze_paths) and clears already loaded pupil / eyelid / gaze / error
+ses.set_gaze_pipeline(pipeline=dict(calibration='monocular_tps_default'))
+gaze = ses.gaze                                # now from that pipeline
 
-# Clips (from <session>/<session>.csv, if present)
+# Load every element of the set pipeline (pupil, eyelid, markers,
+# calibration, gaze, error) into a dict; optionally keep pupil / eyelid /
+# gaze / error as the session's properties. Passing pipeline= sets it first.
+elements = ses.load_gaze_pipeline(load_as_properties=True)
+
+# Clips (from <session>/<session>.csv, if present), as a SessionClipList
+# (summaries, filters and time operators below work on it directly)
 for clip in ses.clips:
     print(clip.tag, clip.duration)
 clip = ses.clips[0]
@@ -165,7 +175,25 @@ vedb-store does not keep its own copy of anything vedb-gaze defines:
   `vedb_gaze.utils.defaults`). Loading always matches what
   `vedb_gaze.pipelines.pipeline_vedb` writes. Old-style pipeline keys ending
   in `_tag` (e.g. `pupil_tag`) still work, with a DeprecationWarning.
+- **Pipelines** are set per `Session` / `SessionClip` with
+  `set_gaze_pipeline(pipeline=, clock=, validation_epoch=)`; the set tags
+  (`.pipeline`) are used by the `pupil`, `eyelid`, `gaze` and `error`
+  properties and by `Session.load_gaze` / `SessionClip.load('gaze')`.
+  `load_gaze_pipeline()` loads all elements with
+  `vedb_gaze.utils.load_pipeline_elements` (for a clip, pupil / eyelid /
+  gaze are clipped; calibration, markers and error are whole-session).
 - **Data folders** default to vedb-gaze's `base_dir` / `proc_dir` (above).
+  A session stored elsewhere can be opened with its full path,
+  `Session('/elsewhere/2021_02_27_10_12_44', proc_path='/elsewhere/proc/2021_02_27_10_12_44')`
+  (`proc_path` defaults to `proc_directory / <session>`). Its clips, and
+  clips derived from them by `+ & -`, `dilate`, etc., keep these folders
+  (`clip.path`, `clip.proc_path`), so `clip.load(...)` and the gaze
+  properties read from them; a clip can also be made directly with
+  `SessionClip(onset, offset, path=..., proc_path=...)` (its session name
+  is then the folder name). `ClipList.save` / `load` keep the folders.
+  Session metadata (field of view, checkerboard size, used to build gaze
+  file names) still comes from `session_info.npz` in `vedb_directory`,
+  by session name.
 - **Utilities** in `vedb_store.utils` such as `onoff_from_binary`,
   `match_time_points` and `get_frame_indices` are vedb-gaze's functions.
 - **Odometry** is loaded with `vedb_gaze.odometry.load_odometry`

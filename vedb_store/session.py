@@ -48,7 +48,7 @@ import functools
 from .utils import get_frame_indices, get_time_split, onoff_from_binary
 # Gaze-pipeline file names and default processing tags come from vedb_gaze,
 # so loading here always matches what vedb_gaze.pipelines.pipeline_vedb writes
-from vedb_gaze.utils import make_file_strings, defaults as gaze_defaults
+from vedb_gaze.utils import make_file_strings, load_pipeline_elements, defaults as gaze_defaults
 from vedb_gaze.options import config as gaze_config
 from vedb_gaze.odometry import load_odometry
 
@@ -110,6 +110,13 @@ def _clip_arraydict(arraydict, index):
     n = len(arraydict['timestamp'])
     return dict((k, v[index]) for k, v in arraydict.items()
                 if isinstance(v, np.ndarray) and (np.ndim(v) > 0) and (len(v) == n))
+
+
+def _as_path(path):
+    """pathlib.Path (with ~ expanded) or None"""
+    if path is None:
+        return None
+    return pathlib.Path(path).expanduser()
 
 
 def get_session_info(session, session_info=None):
@@ -254,15 +261,72 @@ def _get_pipeline(pipeline=None):
     return out
 
 
+# Lazily loaded gaze-pipeline data, cleared when a new pipeline is set
+_PIPELINE_ATTRS = ('_pupil', '_eyelid', '_gaze', '_error')
+# Pipeline elements that can be stored as properties by `load_gaze_pipeline`
+_PROPERTY_ELEMENTS = ('pupil', 'eyelid', 'gaze', 'error')
+
+
+def _set_pipeline_state(obj, pipeline=None, clock=None, validation_epoch=None):
+    """Set pipeline tags / clock / validation epoch on `obj` and clear its
+    lazily loaded pipeline data (shared by Session and SessionClip)"""
+    obj.pipeline = _get_pipeline(pipeline)
+    if clock is not None:
+        obj.clock = clock
+    if validation_epoch is not None:
+        obj.validation_epoch = int(validation_epoch)
+    for attr in _PIPELINE_ATTRS:
+        setattr(obj, attr, None)
+    obj.gaze_paths = None
+
+
+def _build_gaze_paths(obj, session):
+    """File name templates ('%s' for the eye) for `obj.pipeline`"""
+    if obj.pipeline is None:
+        obj.pipeline = _get_pipeline(None)
+    obj.gaze_paths = make_file_strings(**obj.pipeline, **_session_file_kwargs(session), eye=None,
+                                       validation_epoch=obj.validation_epoch)
+    return obj.gaze_paths
+
+
+def _store_pipeline_properties(obj, elements):
+    """Fill lazily loaded properties from `load_pipeline_elements` output"""
+    for k in _PROPERTY_ELEMENTS:
+        value = elements.get(k)
+        if value is None:
+            continue
+        if k == 'error':
+            # one entry per eye, a list over the (single) set validation epoch
+            value = dict((e, v[0]) for e, v in value.items())
+            if any(v is None for v in value.values()):
+                continue
+        setattr(obj, '_' + k, value)
+
+
 class Session(object):
     """Representation of a VEDB recording session.
     
     Contains paths to all relevant files (world video, eye videos, etc.)
     and means to load them, as well as meta-data about the session.
     """
-    def __init__(self, folder, clip_labels='native', clock='native', raise_error=True):
+    def __init__(self, folder, clip_labels='native', clock='native', raise_error=True, proc_path=None):
         """Class for a data collection session for vedb project
 
+        Parameters
+        ----------
+        folder : str or pathlib.Path
+            session folder: a full path (anywhere), or a folder name, which
+            is looked for in the current directory and then in BASE_PATH
+        clip_labels : str, tuple or None, optional
+            labels for `self.clips` (see `load_clips`); None to skip
+            loading clips
+        clock : str, optional
+            clock for loaded data, by default 'native'
+        raise_error : bool, optional
+            raise an error if raw data files are missing, by default True
+        proc_path : str or pathlib.Path, optional
+            folder with this session's processed (gaze pipeline) data, by
+            default None (PROC_PATH / <folder name>; see `proc_path`)
         """
         # Check for existence of folder
         if not isinstance(folder, pathlib.Path):
@@ -282,21 +346,32 @@ class Session(object):
         
         self.folder = folder.name
         self.clock = clock
-        self.gaze_paths = None
         self._base_path = folder.parent
+        self._proc_path = _as_path(proc_path)
         self._path = None
         self._paths = None
-        self._gaze = None
-        self._pupil = None
-        self._eyelids = None
-        self._error = None
         self._features = None
+        # Gaze pipeline: default tags until `set_gaze_pipeline` is called;
+        # file names (`gaze_paths`) are built when first needed
+        self.validation_epoch = 0
+        _set_pipeline_state(self)
         self._world_time = None
         self._recording_duration = self.world_time[-1] - self.world_time[0]
         if clip_labels is not None:
             self.load_clips(clip_labels)
 
     def load_clips(self, clip_labels='native'):
+        """Set `self.clips`: a SessionClipList of the labelled clips in
+        <session>/<session>.csv (empty if there is no csv or it can't be
+        parsed), on this session's world-video timeline
+
+        Parameters
+        ----------
+        clip_labels : str or tuple, optional
+            'native' (default) to keep the csv's location / task labels, or
+            (location_mapping, task_mapping), each 'native' or the name of a
+            yaml file in BASE_PATH mapping csv labels to new labels
+        """
         clip_file = pathlib.Path(self.path) / f'{self.folder}.csv'
         self.clips = []
         if clip_file.exists():
@@ -329,56 +404,110 @@ class Session(object):
             else:
                 task = task_mapping[self.clips[j].task]
             self.clips[j].tag = f'{location}:{task}'
+        # Clips of this session, on its world-video timeline
+        self.clips = SessionClipList([(c.onset, c.offset) for c in self.clips], self.world_time,
+                                     session=self.folder, tags=[c.tag for c in self.clips],
+                                     path=self.path, proc_path=self._proc_path)
         
 
-    def load_gaze_pipeline(self, pipeline=None, clock='native', validation_epoch=0, eye=None):
-        """Set file names (`self.gaze_paths`) for a gaze pipeline
+    def set_gaze_pipeline(self, pipeline=None, clock=None, validation_epoch=None):
+        """Set which gaze pipeline's outputs this session loads
 
-        File names are built by `vedb_gaze.utils.make_file_strings`, so they
-        match the outputs of `vedb_gaze.pipelines.pipeline_vedb`.
+        Stores the full set of processing tags in `self.pipeline`, builds
+        the file name templates (`self.gaze_paths`, with '%s' for the eye;
+        built by `vedb_gaze.utils.make_file_strings`, so they match the
+        outputs of `vedb_gaze.pipelines.pipeline_vedb`), and clears any
+        already loaded pipeline data (`pupil`, `eyelid`, `gaze`, `error`), so
+        that these properties load from the new pipeline. Nothing is loaded
+        here; see `load_gaze_pipeline` to load all pipeline elements.
 
         Parameters
         ----------
-        pipeline : dict, optional
-            dict of preprocessing step tags (strings), each of which identifies
-            how a step of preprocessing was handled, keyed as in
+        pipeline : dict or None, optional
+            dict of preprocessing step tags (strings), each of which
+            identifies how a step of preprocessing was handled, keyed as in
             `vedb_gaze.utils.make_file_strings` (e.g. 'pupil', 'calibration',
             'error'). Tags not given are taken from `pipeline_default` (the
-            vedb_gaze config defaults).
-        clock : str, optional
-            clock for loaded data; 'native' by default
-        validation_epoch : int, optional
-            validation epoch for the error file, by default 0
-        eye : str or None, optional
-            'left' or 'right' to fill in file names; None (default) leaves a
-            '%s' placeholder for the eye
+            vedb_gaze config defaults); None (default) sets all defaults.
+        clock : str or None, optional
+            clock for loaded data; None (default) keeps the current clock
+            ('native' unless set otherwise)
+        validation_epoch : int or None, optional
+            validation epoch for the error file (`error` property); None
+            (default) keeps the current epoch (0 unless set otherwise)
         """
-        self.clock = clock
-        self.gaze_paths = make_file_strings(**_get_pipeline(pipeline), **_session_file_kwargs(self.folder),
-                                            eye=eye, validation_epoch=validation_epoch)
+        _set_pipeline_state(self, pipeline, clock=clock, validation_epoch=validation_epoch)
+        _build_gaze_paths(self, self.folder)
 
+    def load_gaze_pipeline(self, pipeline=None, load_as_properties=False, eye=('left', 'right'), **kwargs):
+        """Load all elements of the gaze pipeline for this session
+
+        Loads with `vedb_gaze.utils.load_pipeline_elements` from this
+        session's processed data folder (`self.proc_path`), for the pipeline set by
+        `set_gaze_pipeline` (the vedb_gaze defaults if it has not been
+        called) and the set validation epoch.
+
+        Parameters
+        ----------
+        pipeline : dict or None, optional
+            if given, first call `set_gaze_pipeline(pipeline=pipeline)` to set
+            (and clear previously loaded data for) a new pipeline. If None
+            (default), use the currently set pipeline.
+        load_as_properties : bool, optional
+            if True, also store the loaded 'pupil', 'eyelid', 'gaze', and
+            'error' (for the set validation epoch) as this session's
+            `pupil`, `eyelid`, `gaze`, and `error` properties, so they are
+            not loaded again. By default False.
+        eye : str or tuple, optional
+            eye(s) to load, by default ('left', 'right'); see
+            `load_pipeline_elements`
+        **kwargs
+            passed to `load_pipeline_elements` (e.g. `fov_str`)
+
+        Returns
+        -------
+        dict
+            pipeline elements, as returned by `load_pipeline_elements`:
+            'folder', plus e.g. 'pupil', 'eyelid', 'gaze' (dicts keyed by eye),
+            'calibration' (eye -> Calibration), marker / cluster files, and
+            'error' (per eye, a list with one entry for the set validation
+            epoch). Steps whose tag is None are omitted.
+        """
+        if pipeline is not None:
+            self.set_gaze_pipeline(pipeline=pipeline)
+        elif self.gaze_paths is None:
+            _build_gaze_paths(self, self.folder)
+        kwargs = dict(_session_file_kwargs(self.folder), **kwargs)
+        elements = load_pipeline_elements(self.proc_path, **self.pipeline, eye=eye,
+                                          validation_epoch=self.validation_epoch, **kwargs)
+        if load_as_properties:
+            _store_pipeline_properties(self, elements)
+        return elements
 
     def load_gaze(self, pipeline=None, eye='both', clock='native'):
         """Load estimate of gaze based on particular pipeline tag
 
-        See also Session.gaze and Session.load_gaze_pipeline()
+        See also Session.gaze and Session.set_gaze_pipeline()
 
         Parameters
         ----------
         pipeline : dict, optional
             dict of preprocessing step tags (strings), keyed as in
-            `vedb_gaze.utils.make_file_strings`; tags not given are taken
-            from `pipeline_default` (see `Session.load_gaze_pipeline`)
+            `vedb_gaze.utils.make_file_strings`. None (default) uses the
+            pipeline set by `set_gaze_pipeline` (`self.pipeline`). A given
+            `pipeline` is used for this call only (tags not given are taken
+            from `pipeline_default`) and does not change the set pipeline.
         clock : str, optional
             which timestamps gaze should have. Default is 'native', which means at ~120 hz
             (native eye camera temporal resolution). 'world_time' specifies that gaze should be
             matched to nearest world timestamp (or averaged over a window according to
             `kwargs` that are passed on to `match_timepoints()`)
         """
-        gaze_paths = make_file_strings(**_get_pipeline(pipeline), **_session_file_kwargs(self.folder), eye=None)
+        tags = self.pipeline if pipeline is None else _get_pipeline(pipeline)
+        gaze_paths = make_file_strings(**tags, **_session_file_kwargs(self.folder), eye=None)
 
-        gaze = dict(left=dict(np.load(PROC_PATH / self.folder / (gaze_paths['gaze']%'left'))),
-                    right=dict(np.load(PROC_PATH / self.folder / (gaze_paths['gaze']%'right'))))
+        gaze = dict(left=dict(np.load(self.proc_path / (gaze_paths['gaze']%'left'))),
+                    right=dict(np.load(self.proc_path / (gaze_paths['gaze']%'right'))))
         # resample to `clock`
         if clock != 'native':
             if clock == 'world_time':
@@ -402,25 +531,50 @@ class Session(object):
         return
     
     @property
+    def pupil(self):
+        """Pupil detection for both eyes (native eye video time), for the
+        pipeline set by `set_gaze_pipeline()`"""
+        if self.gaze_paths is None:
+            _build_gaze_paths(self, self.folder)
+        if self._pupil is None:
+            self._pupil = dict((lr, dict(np.load(self.proc_path / (self.gaze_paths['pupil']%lr),
+                                                 allow_pickle=True))) \
+                               for lr in ['left','right'])
+        return self._pupil
+
+    @property
+    def eyelid(self):
+        """Eyelid detection for both eyes (native eye video time), for the
+        pipeline set by `set_gaze_pipeline()`; None if the pipeline's
+        'eyelid' tag is None"""
+        if self.gaze_paths is None:
+            _build_gaze_paths(self, self.folder)
+        if (self._eyelid is None) and (self.gaze_paths['eyelid'] is not None):
+            self._eyelid = dict((lr, dict(np.load(self.proc_path / (self.gaze_paths['eyelid']%lr),
+                                                  allow_pickle=True))) \
+                                for lr in ['left','right'])
+        return self._eyelid
+
+    @property
     def gaze(self):
         """Always native eye video time for both eyes, if you want other clocks use Session.load_gaze()"""
         if self.gaze_paths is None:
-            self.load_gaze_pipeline()
+            _build_gaze_paths(self, self.folder)
         if self._gaze is None:
-            self._gaze = dict((lr, dict(np.load(PROC_PATH / self.folder / (self.gaze_paths['gaze']%lr)))) \
+            self._gaze = dict((lr, dict(np.load(self.proc_path / (self.gaze_paths['gaze']%lr)))) \
                                for lr in ['left','right'])
         return self._gaze
 
     @property
     def error(self):
         """Gaze error for both eyes, for the validation epoch set in
-        `load_gaze_pipeline()` (epoch 0 by default)"""
+        `set_gaze_pipeline()` (epoch 0 by default)"""
         if self.gaze_paths is None:
-            self.load_gaze_pipeline()
+            _build_gaze_paths(self, self.folder)
         if self._error is None:
-            # make_file_strings returns a list of error files, one per
-            # validation epoch; load_gaze_pipeline asks for a single epoch
-            self._error = dict((lr, dict(np.load(PROC_PATH / self.folder / (self.gaze_paths['error'][0]%lr)))) \
+            # gaze_paths['error'] is a list with one file, for the set
+            # validation epoch
+            self._error = dict((lr, dict(np.load(self.proc_path / (self.gaze_paths['error'][0]%lr)))) \
                                for lr in ['left','right'])
         return self._error
     
@@ -550,7 +704,15 @@ class Session(object):
         if self._path is None:
             self._path = self._base_path / self.folder
         return self._path
-        
+
+    @property
+    def proc_path(self):
+        """Folder with this session's processed (gaze pipeline) data: the
+        `proc_path` given to the Session, or PROC_PATH / <folder name>"""
+        if self._proc_path is not None:
+            return self._proc_path
+        return PROC_PATH / self.folder
+
     @property
     def paths(self):
         if self._paths is None:
@@ -582,9 +744,9 @@ class Session(object):
         return self._paths
     
     @classmethod
-    def from_folder(cls, folder, raise_error=True, load_label_csv=True):
+    def from_folder(cls, folder, raise_error=True, load_label_csv=True, proc_path=None):
         """Creates a new instance of this class from the given `docdict`.
-        
+
         Parameters
         ----------
         folder : string
@@ -592,8 +754,10 @@ class Session(object):
         dbinterface : vedb-store.docdb.dbinterface
             db interface
         raise_error : bool
-            Whether to raise an error if fields are missing. True simply raises an error, 
-            False allows manual input of missing fields. 
+            Whether to raise an error if fields are missing. True simply raises an error,
+            False allows manual input of missing fields.
+        proc_path : str or pathlib.Path, optional
+            folder with this session's processed data (see `Session`)
 
 
 
@@ -627,8 +791,12 @@ class Session(object):
             date = None
             print('Folder name not parseable as a date')
 
+        # Pass the resolved folder (not just its name), so sessions outside
+        # BASE_PATH are found
         ob.__init__(
-              folder=folder.name,
+              folder=folder,
+              raise_error=raise_error,
+              proc_path=proc_path,
               )
         
         return ob
@@ -648,48 +816,94 @@ class SessionClip(object):
     combined with '|' (e.g. 'kitchen:cooking|kitchen:cleaning'). See
     `location` and `task`.
     """
-    def __init__(self, onset, offset, session=None, tag=None):
+    def __init__(self, onset, offset, session=None, tag=None, path=None, proc_path=None):
         """Representation of a time inteval (event, clip) within a session in VEDB
-        
+
         Times used with this class should be on a clock with zero at the first frame
         of the world video.
-        
+
         Parameters
         ----------
-        onset : scalar 
-            Time for start of clip. Times are given w.r.t. common 
+        onset : scalar
+            Time for start of clip. Times are given w.r.t. common
             zero of all timestreams in VEDB data.
-        offset : scalar 
-            Time for end of clip. Times are given w.r.t. common 
+        offset : scalar
+            Time for end of clip. Times are given w.r.t. common
             zero of all timestreams in VEDB data.
         session : str
-            string name (date) for session to which this clip belongs
+            string name (date) for session to which this clip belongs. If
+            None and `path` is given, the name of the `path` folder.
         tag : str
             descriptive string for this clip. By convention, often
             '<location>:<task>'
+        path : str or pathlib.Path, optional
+            session folder with the raw data (videos, timestamps, odometry),
+            if not the default BASE_PATH / <session> (see `path` property)
+        proc_path : str or pathlib.Path, optional
+            folder with this session's processed (gaze pipeline) data, if
+            not the default PROC_PATH / <session> (see `proc_path` property)
 
         """
         self.onset = onset
         self.offset = offset
+        self._path = _as_path(path)
+        self._proc_path = _as_path(proc_path)
+        if (session is None) and (self._path is not None):
+            session = self._path.name
         self.session = session
         self.tag = tag
         # lazy loading
-        self.gaze_paths = None
         self._session_obj = None
-        self._pupil = None
-        self._gaze = None
-        self._error = None
         self._odometry = None
-    
+        # Gaze pipeline: default tags until `set_gaze_pipeline` is called;
+        # file names (`gaze_paths`) are built when first needed
+        self.clock = 'native'
+        self.validation_epoch = 0
+        _set_pipeline_state(self)
+
     @classmethod
-    def from_indices(cls, onset_i, offset_i, timestamps, session=None, tag=None):
+    def from_indices(cls, onset_i, offset_i, timestamps, session=None, tag=None, path=None, proc_path=None):
         ob = cls.__new__(cls)
-        ob.__init__(timestamps[onset_i], timestamps[offset_i], session=session, tag=tag)
+        ob.__init__(timestamps[onset_i], timestamps[offset_i], session=session, tag=tag,
+                    path=path, proc_path=proc_path)
         return ob
-    
+
     @property
     def duration(self,):
         return self.offset - self.onset
+
+    @property
+    def path(self):
+        """Session folder with the raw data: the `path` given to the clip,
+        or BASE_PATH / <session> (None if the clip has neither)"""
+        if self._path is not None:
+            return self._path
+        if self.session is None:
+            return None
+        return BASE_PATH / str(self.session)
+
+    @property
+    def proc_path(self):
+        """Folder with this session's processed (gaze pipeline) data: the
+        `proc_path` given to the clip, or PROC_PATH / <session> (None if
+        the clip has neither)"""
+        if self._proc_path is not None:
+            return self._proc_path
+        if self.session is None:
+            return None
+        return PROC_PATH / str(self.session)
+
+    def _locations(self):
+        """Explicitly given (path, proc_path), to pass on to derived clips"""
+        return dict(path=self._path, proc_path=self._proc_path)
+
+    def _session(self):
+        """Session object for this clip's session folder (cached)"""
+        if self.path is None:
+            raise ValueError('Cannot load data for a clip without a `session` or `path`')
+        if self._session_obj is None:
+            self._session_obj = Session(self.path, clip_labels=None, proc_path=self._proc_path)
+        return self._session_obj
     
     def _tag_parts(self):
         """(location, task) for each '|'-separated part of the tag; a part
@@ -718,7 +932,11 @@ class SessionClip(object):
         return _join_unique([location for location, _ in self._tag_parts()])
 
     def _value(self):
-        return (self.session, float(self.onset), float(self.offset), self.tag)
+        # The session folder is included, so clips of same-named sessions in
+        # different folders differ; clips with default folders compare as
+        # (session, onset, offset, tag)
+        path = None if self.path is None else str(self.path)
+        return (self.session, float(self.onset), float(self.offset), self.tag, path)
 
     def _sort_key(self):
         # Clips without a session sort last
@@ -766,27 +984,91 @@ class SessionClip(object):
     def __rsub__(self, other):
         return ClipList(_as_clips(other)) - self
     
-    def load_gaze_pipeline(self, pipeline=None, clock='native', eye=None, validation_epoch=0):
-        """Load specific gaze pipeline. Allows for non-default gaze to be loaded.
+    def set_gaze_pipeline(self, pipeline=None, clock=None, validation_epoch=None):
+        """Set which gaze pipeline's outputs this clip loads
 
-        Sets `self.gaze_paths`; see `Session.load_gaze_pipeline` for arguments.
-        `pipeline` keys follow `vedb_gaze.utils.make_file_strings`, and tags
-        not given are taken from `pipeline_default`.
+        Stores the full set of processing tags in `self.pipeline`, builds
+        the file name templates (`self.gaze_paths`, with '%s' for the eye),
+        and clears any already loaded pipeline data (`pupil`, `eyelid`,
+        `gaze`, `error`), so that these properties load from the new
+        pipeline. Nothing is loaded here; see `load_gaze_pipeline`. See
+        `Session.set_gaze_pipeline` for the arguments; `clock` ('native' or
+        'world_time') also sets the clock that `pupil`, `eyelid` and `gaze`
+        are matched to. If the clip has no session, only the tags, clock and
+        validation epoch are set (`gaze_paths` stays None).
         """
-        self.clock = clock
-        if self.session is None:
-            return None
-        self.gaze_paths = make_file_strings(**_get_pipeline(pipeline), **_session_file_kwargs(self.session),
-                                            eye=eye, validation_epoch=validation_epoch)
+        _set_pipeline_state(self, pipeline, clock=clock, validation_epoch=validation_epoch)
+        if self.session is not None:
+            _build_gaze_paths(self, self.session)
 
-        #self._error = dict((lr, np.load(self.gaze_paths['gaze']%lr)) for lr in eye)
+    def _ensure_gaze_paths(self):
+        """Build `gaze_paths` for the set pipeline if needed"""
+        if self.session is None:
+            raise ValueError('Cannot load gaze pipeline data for a clip with no `session`')
+        if self.gaze_paths is None:
+            _build_gaze_paths(self, self.session)
+        return self.gaze_paths
+
+    def _clip_eye_data(self, per_eye):
+        """Clip each eye's arraydict to this clip and match it to `self.clock`"""
+        out = dict((e, self(d)) for e, d in per_eye.items())
+        if self.clock != 'native':
+            if self.clock == 'world_time':
+                this_time = self.load('world_time')
+            else:
+                raise NotImplementedError("can only handle 'native' and 'world_time' for clocks so far")
+            for e in out.keys():
+                out[e] = utils.match_time_points(dict(timestamp=this_time), out[e])
+        return out
+
+    def load_gaze_pipeline(self, pipeline=None, load_as_properties=False, eye=('left', 'right'), **kwargs):
+        """Load all elements of the gaze pipeline for this clip
+
+        As `Session.load_gaze_pipeline`, but the per-eye time series
+        ('pupil', 'eyelid', 'gaze') are clipped to this clip and matched to
+        the set clock (as the `pupil`, `eyelid` and `gaze` properties are).
+        Calibration, marker / cluster files and 'error' are for the whole
+        session.
+
+        Parameters
+        ----------
+        pipeline : dict or None, optional
+            if given, first call `set_gaze_pipeline(pipeline=pipeline)`; if
+            None (default), use the currently set pipeline
+        load_as_properties : bool, optional
+            if True, also store the loaded 'pupil', 'eyelid', 'gaze', and
+            'error' as this clip's `pupil`, `eyelid`, `gaze`, and `error`
+            properties. By default False.
+        eye : str or tuple, optional
+            eye(s) to load, by default ('left', 'right')
+        **kwargs
+            passed to `vedb_gaze.utils.load_pipeline_elements`
+
+        Returns
+        -------
+        dict
+            pipeline elements (see `Session.load_gaze_pipeline`), with
+            'pupil', 'eyelid' and 'gaze' clipped
+        """
+        if pipeline is not None:
+            self.set_gaze_pipeline(pipeline=pipeline)
+        self._ensure_gaze_paths()
+        kwargs = dict(_session_file_kwargs(self.session), **kwargs)
+        elements = load_pipeline_elements(self.proc_path, **self.pipeline, eye=eye,
+                                          validation_epoch=self.validation_epoch, **kwargs)
+        for k in ('pupil', 'eyelid', 'gaze'):
+            if elements.get(k) is not None:
+                elements[k] = self._clip_eye_data(elements[k])
+        if load_as_properties:
+            _store_pipeline_properties(self, elements)
+        return elements
 
     def quickshow(self, n=5, buffer=0.05, with_gaze_box=True, axs=None):
         if self.session is None:
             raise ValueError('Must have session defined to work.')
         ar = 4/3 # Questionable to hard code this
         rect_size = (600, 600)
-        ses = Session(self.session)
+        ses = self._session()
         st, fin = self.indices(ses.world_time)
         dur = fin - st
         # Allow a buffer at start and end
@@ -820,50 +1102,46 @@ class SessionClip(object):
 
     @property
     def pupil(self):
-        if self.gaze_paths is None:
-            self.load_gaze_pipeline()
+        """Pupil detection for both eyes, clipped to this clip and matched
+        to the set clock, for the pipeline set by `set_gaze_pipeline()`"""
+        paths = self._ensure_gaze_paths()
         if self._pupil is None:
-            self._pupil = dict((lr, self(dict(np.load(PROC_PATH / self.session / (self.gaze_paths['pupil']%lr),
-                                                      allow_pickle=True)))) \
-                               for lr in ['left','right'])
-            # Enumerate options here for clock
-            if self.clock != 'native':
-                if self.clock == 'world_time':
-                    this_time = self.load('world_time')
-                else:
-                    raise NotImplementedError("can only handle 'native' and 'world_time' for clocks so far")
-                for e in self._pupil.keys():
-                    self._pupil[e] = utils.match_time_points(dict(timestamp=this_time), self._pupil[e])
+            self._pupil = self._clip_eye_data(dict(
+                (lr, dict(np.load(self.proc_path / (paths['pupil']%lr), allow_pickle=True)))
+                for lr in ['left','right']))
         return self._pupil
-    
+
+    @property
+    def eyelid(self):
+        """Eyelid detection for both eyes, clipped to this clip and matched
+        to the set clock; None if the pipeline's 'eyelid' tag is None"""
+        paths = self._ensure_gaze_paths()
+        if (self._eyelid is None) and (paths['eyelid'] is not None):
+            self._eyelid = self._clip_eye_data(dict(
+                (lr, dict(np.load(self.proc_path / (paths['eyelid']%lr), allow_pickle=True)))
+                for lr in ['left','right']))
+        return self._eyelid
+
     @property
     def gaze(self):
-        if self.gaze_paths is None:
-            self.load_gaze_pipeline()
+        """Gaze for both eyes, clipped to this clip and matched to the set
+        clock, for the pipeline set by `set_gaze_pipeline()`"""
+        paths = self._ensure_gaze_paths()
         if self._gaze is None:
-            self._gaze = dict((lr, self(dict(np.load(PROC_PATH / self.session / (self.gaze_paths['gaze']%lr))))) \
-                               for lr in ['left','right'])
-            # Enumerate options here for clock
-            if self.clock != 'native':
-                if self.clock == 'world_time':
-                    this_time = self.load('world_time')
-                else:
-                    raise NotImplementedError("can only handle 'native' and 'world_time' for clocks so far")
-                #this_time = getattr(self, this_time)
-                for e in self._gaze.keys():
-                    self._gaze[e] = utils.match_time_points(dict(timestamp=this_time), self._gaze[e])
+            self._gaze = self._clip_eye_data(dict(
+                (lr, dict(np.load(self.proc_path / (paths['gaze']%lr))))
+                for lr in ['left','right']))
         return self._gaze
 
     @property
     def error(self):
         """Gaze error for both eyes (whole session, not clipped), for the
-        validation epoch set in `load_gaze_pipeline()` (epoch 0 by default)"""
-        if self.gaze_paths is None:
-            self.load_gaze_pipeline()
+        validation epoch set in `set_gaze_pipeline()` (epoch 0 by default)"""
+        paths = self._ensure_gaze_paths()
         if self._error is None:
-            # make_file_strings returns a list of error files, one per
-            # validation epoch; load_gaze_pipeline asks for a single epoch
-            self._error = dict((lr, dict(np.load(PROC_PATH / self.session / (self.gaze_paths['error'][0]%lr)))) \
+            # gaze_paths['error'] is a list with one file, for the set
+            # validation epoch
+            self._error = dict((lr, dict(np.load(self.proc_path / (paths['error'][0]%lr)))) \
                                for lr in ['left','right'])
         return self._error
 
@@ -919,7 +1197,7 @@ class SessionClip(object):
             self.onset = on
             self.offset = off
         else:
-            return SessionClip(on, off, self.session, tag=self.tag)
+            return SessionClip(on, off, self.session, tag=self.tag, **self._locations())
 
     def times(self, include_duration=False):
         if include_duration:
@@ -978,39 +1256,44 @@ class SessionClip(object):
         **kwargs
             passed to the loading function (for processed odometry, to
             `load_odometry`)
+
+        Raw data are loaded from the clip's session folder (`self.path`);
+        gaze from its processed data folder (`self.proc_path`).
         """
-        if self.session is None:
-            raise ValueError('Cannot load data with clip `session` set')
+        if self.path is None:
+            raise ValueError('Cannot load data for a clip without a `session` or `path`')
         if data_type == 'world_camera':
-            fname = BASE_PATH / self.session / 'worldPrivate.mp4'
-            ftime = BASE_PATH / self.session / 'world_timestamps_0start.npy'
+            fname = self.path / 'worldPrivate.mp4'
+            ftime = self.path / 'world_timestamps_0start.npy'
             world_time = np.load(ftime)
             data = file_io.load_video(fname, frames=self.indices(world_time), **kwargs)
             time = world_time[self.binary(world_time)]
             return time, data
         elif data_type == 'world_time': 
-            ftime = BASE_PATH / self.session / 'world_timestamps_0start.npy'
+            ftime = self.path / 'world_timestamps_0start.npy'
             world_time = np.load(ftime)
             time = world_time[self.binary(world_time)]
             return time
         elif data_type == 'gaze':
-            ses = Session(self.session)
+            ses = self._session()
+            # use this clip's pipeline unless one is given
+            kwargs.setdefault('pipeline', self.pipeline)
             gaze = ses.load_gaze(**kwargs)
             return self(gaze)
         elif (data_type == 'odometry') and processed:
-            odo = load_odometry(BASE_PATH / self.session, **kwargs)
+            odo = load_odometry(self.path, **kwargs)
             return _clip_arraydict(odo, self.binary(odo['timestamp']))
         elif data_type == 'odometry':
-            odo = file_io.load_msgpack((BASE_PATH / self.session / 'odometry.pldata'))
+            odo = file_io.load_msgpack((self.path / 'odometry.pldata'))
             odo = utils.dictlist_to_arraydict(odo)
             # Replace odometry time with 0-referenced time
-            odo_t = np.load(BASE_PATH / self.session / 'odometry_timestamps_0start.npy')
+            odo_t = np.load(self.path / 'odometry_timestamps_0start.npy')
             odo['timestamp'] = odo_t
             return self(odo)
         elif data_type in ('eye_left', 'eye_right'):
             lr = '1' if 'left' in data_type else '0'
-            fname = BASE_PATH / self.session / f'eye{lr}{EYE_PRIVACY_SETTING}.mp4'
-            ftime = BASE_PATH / self.session / f'eye{lr}_timestamps_0start.npy'
+            fname = self.path / f'eye{lr}{EYE_PRIVACY_SETTING}.mp4'
+            ftime = self.path / f'eye{lr}_timestamps_0start.npy'
             data_time = np.load(ftime)
             data = file_io.load_video(fname, frames=self.indices(data_time), **kwargs)
             time = data_time[self.binary(data_time)]            
@@ -1042,7 +1325,7 @@ class SessionClip(object):
         start_times += np.cumsum(time_to_add)
         start_times += self.onset
         output = np.array([start_times, start_times+sample_duration]).T
-        return [SessionClip(*times, tag=self.tag, session=self.session) for times in output]
+        return [SessionClip(*times, tag=self.tag, session=self.session, **self._locations()) for times in output]
 
     def shade_bg(self, ax=None, fcol=(.9, .9, .9), yl=None, vert=False, zorder=-1):
         """Shade in xtick grid (every other tick mark is gray/white)"""
@@ -1085,20 +1368,18 @@ class SessionClip(object):
         ----------
         pupil_str, gaze_str : str or None, optional
             pupil / gaze file name templates (with '%s' for the eye) in
-            PROC_PATH / <session>. By default None, which uses this clip's
-            pipeline (`self.gaze_paths`, set by `load_gaze_pipeline()`; the
+            the clip's `proc_path`. By default None, which uses this clip's
+            pipeline (`self.gaze_paths`, set by `set_gaze_pipeline()`; the
             vedb_gaze default tags if it has not been called).
         """
         if (pupil_str is None) or (gaze_str is None):
-            if self.gaze_paths is None:
-                self.load_gaze_pipeline()
+            paths = self._ensure_gaze_paths()
             if pupil_str is None:
-                pupil_str = self.gaze_paths['pupil']
+                pupil_str = paths['pupil']
             if gaze_str is None:
-                gaze_str = self.gaze_paths['gaze']
+                gaze_str = paths['gaze']
         if ('%s' not in pupil_str) or ('%s' not in gaze_str):
-            raise ValueError("pupil / gaze file names need a '%s' placeholder for the eye; "
-                             "call load_gaze_pipeline() with eye=None")
+            raise ValueError("pupil / gaze file names need a '%s' placeholder for the eye")
         global eye_left_frame
         global eye_left_image
         global eye_right_frame    
@@ -1107,11 +1388,11 @@ class SessionClip(object):
         si = get_session_info(self.session)
         
         try:
-            ses = Session.from_folder(self.session, raise_error=raise_error)
-            pl = PROC_PATH / ses.folder / (pupil_str%'left')
-            gl = PROC_PATH / ses.folder / (gaze_str%'left')
-            pr = PROC_PATH / ses.folder / (pupil_str%'right')
-            gr = PROC_PATH / ses.folder / (gaze_str%'right')
+            ses = Session.from_folder(self.path, raise_error=raise_error, proc_path=self._proc_path)
+            pl = self.proc_path / (pupil_str%'left')
+            gl = self.proc_path / (gaze_str%'left')
+            pr = self.proc_path / (pupil_str%'right')
+            gr = self.proc_path / (gaze_str%'right')
             include_left_eye = 'eye_left' in ses.paths
             include_right_eye = 'eye_right' in ses.paths
             
@@ -1375,6 +1656,21 @@ def _first_session(clips):
     return None
 
 
+def _clip_locations(clips):
+    """Explicit (path, proc_path) of `clips` (one session), to pass on to
+    clips derived from them: the first explicitly given value of each (None
+    if none was given). Warns if the clips give different folders."""
+    out = {}
+    for key, attr in (('path', '_path'), ('proc_path', '_proc_path')):
+        given = [getattr(c, attr, None) for c in clips]
+        given = [g for g in given if g is not None]
+        if len(set(given)) > 1:
+            warnings.warn(f"Clips of session {_first_session(clips)} have different `{key}` folders "
+                          f"({sorted(set(str(g) for g in given))}); using {given[0]}")
+        out[key] = given[0] if len(given) > 0 else None
+    return out
+
+
 def _merge_clips(clips):
     """Merge clips that overlap or touch (one session) into single clips
 
@@ -1388,7 +1684,7 @@ def _merge_clips(clips):
             groups[-1][2].append(clip)
         else:
             groups.append([clip.onset, clip.offset, [clip]])
-    return [SessionClip(on, off, session=_first_session(cc), tag=_combine_tags(cc))
+    return [SessionClip(on, off, session=_first_session(cc), tag=_combine_tags(cc), **_clip_locations(cc))
             for on, off, cc in groups]
 
 
@@ -1404,7 +1700,7 @@ def _intersect_clips(clips_a, clips_b):
             on, off = max(a.onset, b.onset), min(a.offset, b.offset)
             if off > on:
                 pieces.append(SessionClip(on, off, session=_first_session([a, b]),
-                                          tag=_combine_tags([a, b])))
+                                          tag=_combine_tags([a, b]), **_clip_locations([a, b])))
     return _merge_clips(pieces)
 
 
@@ -1429,7 +1725,8 @@ def _subtract_clips(clips_a, clips_b):
                 if b.offset < off:
                     remaining.append((b.offset, off))
             pieces = remaining
-        out.extend(SessionClip(on, off, session=a.session, tag=a.tag) for on, off in pieces if off > on)
+        out.extend(SessionClip(on, off, session=a.session, tag=a.tag, **a._locations())
+                   for on, off in pieces if off > on)
     return _sort_by_time(out)
 
 
@@ -1450,7 +1747,8 @@ def _clip_not(clips_a, clips_b):
     """Whole clips of `clips_a` that do not overlap (or touch) any clip of
     `clips_b`, unchanged (one session)"""
     keep = [a for a in clips_a if not _overlaps_any(a, clips_b)]
-    return _sort_by_time([SessionClip(a.onset, a.offset, session=a.session, tag=a.tag) for a in keep])
+    return _sort_by_time([SessionClip(a.onset, a.offset, session=a.session, tag=a.tag, **a._locations())
+                          for a in keep])
 
 
 def _as_clips(clips):
@@ -1652,9 +1950,9 @@ class SessionClipList(_ClipSummaries):
     of the clips it is combined with. Empty results are empty
     SessionClipLists.
     """
-    def __init__(self, onsets_offsets, native_timestamps, session=None, tags=None):
+    def __init__(self, onsets_offsets, native_timestamps, session=None, tags=None, path=None, proc_path=None):
         """List of clips
-        
+
         all times passed to this and its methods must be normalized to session start
         i.e. starting when the first data stream for a session came online.
 
@@ -1665,12 +1963,21 @@ class SessionClipList(_ClipSummaries):
         native_timestamps : array
             timestamps of the session timeline (e.g. world video time)
         session : str, optional
-            session (folder) name
+            session (folder) name; if None and `path` is given, the name of
+            the `path` folder
         tags : list, optional
             one tag per clip
+        path, proc_path : str or pathlib.Path, optional
+            session folder (raw data) and processed data folder, if not the
+            defaults BASE_PATH / <session> and PROC_PATH / <session>; given
+            to every clip (see `SessionClip`)
         """
         self.clip_list = []
         self.native_timestamps = native_timestamps
+        self._path = _as_path(path)
+        self._proc_path = _as_path(proc_path)
+        if (session is None) and (self._path is not None):
+            session = self._path.name
         self.session = session
         if not isinstance(onsets_offsets, np.ndarray):
             onsets_offsets = np.asarray(onsets_offsets)
@@ -1683,14 +1990,36 @@ class SessionClipList(_ClipSummaries):
                 tag = None
             else:
                 tag = tags[j]
-            self.clip_list.append(SessionClip(onset, offset, session=session, tag=tag))
+            self.clip_list.append(SessionClip(onset, offset, session=session, tag=tag,
+                                              path=self._path, proc_path=self._proc_path))
+
+    @property
+    def path(self):
+        """Session folder (raw data): `path` given to the list, or
+        BASE_PATH / <session> (None without a session)"""
+        if self._path is not None:
+            return self._path
+        return None if self.session is None else BASE_PATH / str(self.session)
+
+    @property
+    def proc_path(self):
+        """Processed data folder: `proc_path` given to the list, or
+        PROC_PATH / <session> (None without a session)"""
+        if self._proc_path is not None:
+            return self._proc_path
+        return None if self.session is None else PROC_PATH / str(self.session)
 
     def _new(self, clips, session=None):
-        """SessionClipList with `clips` on the same timeline"""
+        """SessionClipList with `clips` on the same timeline (and in the same
+        folders: this list's, or else those of `clips`)"""
         if session is None:
             session = self.session
+        locations = _clip_locations(clips)
+        path = self._path if self._path is not None else locations['path']
+        proc_path = self._proc_path if self._proc_path is not None else locations['proc_path']
         return SessionClipList([(c.onset, c.offset) for c in clips], self.native_timestamps,
-                               session=session, tags=[c.tag for c in clips])
+                               session=session, tags=[c.tag for c in clips],
+                               path=path, proc_path=proc_path)
 
     def binary(self, timestamps=None, comparison_type=('>=', '<')):
         """Return binary version of this list over full duration of 
@@ -1752,7 +2081,8 @@ class SessionClipList(_ClipSummaries):
     def invert(self, comparison_type=('>=', '<')):
         """Clips for the time between clips (on `native_timestamps`); tags are None"""
         out = SessionClipList.from_binary(~self.binary(comparison_type=comparison_type),
-                                          self.native_timestamps, session=self.session)
+                                          self.native_timestamps, session=self.session,
+                                          path=self._path, proc_path=self._proc_path)
         # Kill any 1-frame clips
         out.clip_list = [clip for clip in out if clip.duration > 0]
         return out
@@ -1762,20 +2092,20 @@ class SessionClipList(_ClipSummaries):
         return [x.tag for x in self]
 
     @classmethod
-    def from_indices(cls, onoff_indices, native_timestamps, session=None, tags=None):
+    def from_indices(cls, onoff_indices, native_timestamps, session=None, tags=None, path=None, proc_path=None):
         ob = cls.__new__(cls)
         onoffs = _indices_to_times(onoff_indices, native_timestamps)
-        ob.__init__(onoffs, native_timestamps, session=session, tags=tags)
+        ob.__init__(onoffs, native_timestamps, session=session, tags=tags, path=path, proc_path=proc_path)
         return ob
 
     @classmethod
-    def from_binary(cls, binary, native_timestamps, session=None, tags=None):
+    def from_binary(cls, binary, native_timestamps, session=None, tags=None, path=None, proc_path=None):
         """Clips for runs of True in `binary` (one value per native timestamp).
         Tags are None unless `tags` (one per run) is given."""
         ob = cls.__new__(cls)
         onoff_indices = onoff_from_binary(binary, return_duration=False)
         onoffs = _indices_to_times(onoff_indices, native_timestamps)
-        ob.__init__(onoffs, native_timestamps, session=session, tags=tags)
+        ob.__init__(onoffs, native_timestamps, session=session, tags=tags, path=path, proc_path=proc_path)
         return ob
     
     @classmethod
@@ -1787,7 +2117,7 @@ class SessionClipList(_ClipSummaries):
               'SessionClip objects in SessionClipList must be from same session!'
         onoffs = [(x.onset, x.offset) for x in list_of_clips]
         tags = [x.tag for x in list_of_clips]
-        ob.__init__(onoffs, native_timestamps, session=session, tags=tags)
+        ob.__init__(onoffs, native_timestamps, session=session, tags=tags, **_clip_locations(list_of_clips))
         return ob
 
     def to_cliplist(self, name='MyClipList'):
@@ -2037,7 +2367,8 @@ class ClipList(_ClipSummaries):
             timeline for each session's SessionClipList: a dict of session
             -> timestamps, or one array (only if there is one session). By
             default, each session's world video timestamps
-            (BASE_PATH / <session> / world_timestamps_0start.npy).
+            (world_timestamps_0start.npy in the session folder: the clips'
+            `path`, by default BASE_PATH / <session>).
 
         Returns
         -------
@@ -2050,33 +2381,34 @@ class ClipList(_ClipSummaries):
         out = {}
         for session in _sort_unique(groups.keys()):
             clips = groups[session]
+            locations = _clip_locations(clips)
             if native_timestamps is None:
-                timestamps = np.load(BASE_PATH / str(session) / 'world_timestamps_0start.npy')
+                folder = locations['path'] if locations['path'] is not None else BASE_PATH / str(session)
+                timestamps = np.load(folder / 'world_timestamps_0start.npy')
             elif isinstance(native_timestamps, dict):
                 timestamps = native_timestamps[session]
             else:
                 timestamps = native_timestamps
             out[session] = SessionClipList([(c.onset, c.offset) for c in clips], timestamps,
-                                           session=session, tags=[c.tag for c in clips])
+                                           session=session, tags=[c.tag for c in clips], **locations)
         return out
     
     def save(self, fname=None, path=SAMPLE_PATH):
-        """Save clips (onset, offset, session, tag) to `path / fname`
-        (by default `<name>.npz` in SAMPLE_PATH)"""
+        """Save clips (onset, offset, session, tag, and any explicitly given
+        `path` / `proc_path` folders) to `path / fname` (by default
+        `<name>.npz` in SAMPLE_PATH)"""
         if fname is None:
             fname = f'{self.name}.npz'
         fpath = pathlib.Path(path) / fname
-        to_save = [dict((k, getattr(x, k)) for k in ['onset', 'offset', 'session','tag']) for x in self]
-        np.savez(fpath, **utils.dictlist_to_arraydict(to_save))
-    
-    
+        save_clips(self, fpath)
+
+
     @classmethod
     def load(cls, fpath):
         if not isinstance(fpath, pathlib.Path):
             fpath = pathlib.Path(fpath)
         ob = cls.__new__(cls)
-        cc = utils.arraydict_to_dictlist(dict(np.load(fpath, allow_pickle=True)))
-        ob.__init__([SessionClip(**c) for c in cc], name=fpath.stem)
+        ob.__init__(load_clips(fpath), name=fpath.stem)
         return ob
 
     def __len__(self):
@@ -2151,7 +2483,7 @@ def parse_csv(folder):
     for st, fin, loc_, lab_ in zip(frames[:-1], frames[1:], locations, tasks):
         st = np.minimum(st, n-1)
         fn = np.minimum(fin, n-1)
-        clip = SessionClip.from_indices(st, fn, world_time, session=str(folder.name), tag=f'{loc_}:{lab_}')
+        clip = SessionClip.from_indices(st, fn, world_time, session=str(folder.name), tag=f'{loc_}:{lab_}', path=folder)
         clips.append(clip)
     
     return clips
@@ -2177,12 +2509,27 @@ def _check_paths(fpath):
     return missing_files
 
 def save_clips(clips, fname):
-    to_save = [dict((k, getattr(x, k)) for k in ['onset', 'offset', 'session','tag']) for x in clips]
+    """Save clips (onset, offset, session, tag, and explicitly given `path`
+    / `proc_path` folders, as strings or None) to an .npz file"""
+    to_save = []
+    for x in clips:
+        record = dict((k, getattr(x, k)) for k in ['onset', 'offset', 'session', 'tag'])
+        for k, v in x._locations().items():
+            record[k] = None if v is None else str(v)
+        to_save.append(record)
     np.savez(fname, **utils.dictlist_to_arraydict(to_save))
 
 def load_clips(fname):
+    """Load clips saved by `save_clips` / `ClipList.save` (files saved
+    without `path` / `proc_path` load with the default folders)"""
     cc = utils.arraydict_to_dictlist(dict(np.load(fname, allow_pickle=True)))
-    return [SessionClip(**c) for c in cc]
+    out = []
+    for c in cc:
+        for k in ('path', 'proc_path'):
+            if k in c and c[k] is not None:
+                c[k] = str(c[k])
+        out.append(SessionClip(**c))
+    return out
 
 
 
